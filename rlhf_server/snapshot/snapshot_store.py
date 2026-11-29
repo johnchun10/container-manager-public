@@ -118,17 +118,27 @@ def _image_groups(snapshots: list["Snapshot"], per_archive: int) -> list[list[st
     return [group for group in groups if group]
 
 
+def _archive_images(archive: Path) -> list[str]:
+    """The image names (tags) a docker-archive holds, from its manifest.json."""
+    with tarfile.open(archive) as tar:
+        member = next(m for m in tar if posixpath.normpath(m.name) == "manifest.json")
+        return [tag for image in json.load(tar.extractfile(member)) for tag in image.get("RepoTags") or []]
+
+
 def _split_archive(archive: Path, out_dir: Path, manifest_bytes: int = MANIFEST_BYTES,
-                   per_archive: int = IMAGES_PER_ARCHIVE) -> Iterator[Path]:
+                   per_archive: int = IMAGES_PER_ARCHIVE, keep: set[str] | None = None) -> Iterator[Path]:
     """Writes a docker-archive of many images as several smaller ones in
     `out_dir`, each with part of the list of images (manifest.json) and the
-    config and layer files those images name. The archive itself is left as
-    it is. Yields each part once it is written, so the caller can load and
-    delete one before the next takes its space."""
+    config and layer files those images name. With `keep`, only the images
+    tagged with one of those names go into the parts. The archive itself is
+    left as it is. Yields each part once it is written, so the caller can
+    load and delete one before the next takes its space."""
     out_dir.mkdir(parents=True, exist_ok=True)
     with tarfile.open(archive) as tar:
         members = {posixpath.normpath(member.name): member for member in tar}
         manifest = json.load(tar.extractfile(members["manifest.json"]))
+        if keep is not None:
+            manifest = [image for image in manifest if keep.intersection(image.get("RepoTags") or [])]
         groups, size = [[]], 0
         for image in manifest:
             entry_bytes = len(json.dumps(image))
@@ -161,18 +171,21 @@ def _split_archive(archive: Path, out_dir: Path, manifest_bytes: int = MANIFEST_
             yield part
 
 
-def _load_archive(archive: Path) -> None:
-    """Loads an image archive into the image store. One that podman refuses
-    because its list of images is too long is split and loaded in parts."""
-    result = _docker("load", "-i", str(archive))
-    if result.returncode == 0:
-        return
-    if MANIFEST_TOO_LARGE not in result.stderr:
-        raise RuntimeError(f"loading {archive} failed: {result.stderr.strip()}")
+def _load_archive(archive: Path, keep: set[str] | None = None) -> None:
+    """Loads an image archive into the image store: all of it, or with `keep`
+    only the images of those names (copied out into smaller archives first;
+    loading a run's ~3,000 snapshots took up to 2 h 17 min). One that podman
+    refuses because its list of images is too long is split and loaded in parts."""
+    if keep is None:
+        result = _docker("load", "-i", str(archive))
+        if result.returncode == 0:
+            return
+        if MANIFEST_TOO_LARGE not in result.stderr:
+            raise RuntimeError(f"loading {archive} failed: {result.stderr.strip()}")
+        print(f"{archive} lists too many images to load at once; loading it in parts")
     parts_dir = archive.with_name(f"{archive.stem}.parts")
     try:
-        print(f"{archive} lists too many images to load at once; loading it in parts")
-        for part in _split_archive(archive, parts_dir):
+        for part in _split_archive(archive, parts_dir, **({} if keep is None else {"keep": keep})):
             result = _docker("load", "-i", str(part))
             if result.returncode != 0:
                 raise RuntimeError(f"loading {part} (a part of {archive}) failed: {result.stderr.strip()}")
@@ -508,21 +521,35 @@ class SnapshotStore:
               f"in {time.perf_counter() - st:.2f}s")
         return {"snapshots": len(chosen), "images": len(images), "bytes": size, "unknown": unknown}
 
-    def load(self, directory: Path) -> dict:
+    def load(self, directory: Path, snapshot_ids: list[str] | None = None) -> dict:
         """Loads what save() wrote: the images into this node's image store
-        and the records into this manager. A task dir that no longer exists is
-        copied back to the path it had. A snapshot whose images or task dir
-        are not there afterwards is left out.
+        and the records into this manager, for every saved snapshot or only
+        the listed ones (then only their images are loaded, and an archive
+        without any of them is not read past its list of images). A task dir
+        that no longer exists is copied back to the path it had. A snapshot
+        whose images or task dir are not there afterwards is left out.
 
-        Returns {"snapshots" (now restorable), "missing" (ids left out)}."""
+        Returns {"snapshots" (now restorable), "missing" (ids left out),
+        "unknown" (listed ids the save does not hold)}."""
         directory = Path(directory)
         records_path = directory / RECORDS_FILE
         if not records_path.exists():
             raise FileNotFoundError(f"no {RECORDS_FILE} in {directory}")
         st = time.perf_counter()
         records = json.loads(records_path.read_text())["snapshots"]
-        for archive in _archives(directory):
-            _load_archive(archive)
+        unknown: list[str] = []
+        if snapshot_ids is None:
+            for archive in _archives(directory):
+                _load_archive(archive)
+        else:
+            wanted = list(dict.fromkeys(snapshot_ids))
+            saved = {record["snapshot_id"] for record in records}
+            unknown = [i for i in wanted if i not in saved]
+            records = [record for record in records if record["snapshot_id"] in set(wanted)]
+            keep = {name for record in records for name in record["image_names"]}
+            for archive in _archives(directory):
+                if keep.intersection(_archive_images(archive)):
+                    _load_archive(archive, keep)
         loaded, missing = [], []
         for record in records:
             snapshot = Snapshot(**{**record, "task_dir": Path(record["task_dir"])})
@@ -539,5 +566,6 @@ class SnapshotStore:
                 self.snapshots[snapshot.snapshot_id] = snapshot
             loaded.append(snapshot.snapshot_id)
         print(f"Loaded {len(loaded)} snapshots from {directory} in {time.perf_counter() - st:.2f}s"
-              + (f"; left out {len(missing)} with no images or task dir" if missing else ""))
-        return {"snapshots": len(loaded), "missing": missing}
+              + (f"; left out {len(missing)} with no images or task dir" if missing else "")
+              + (f"; {len(unknown)} asked for are not in the save" if unknown else ""))
+        return {"snapshots": len(loaded), "missing": missing, "unknown": unknown}
