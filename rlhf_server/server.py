@@ -318,9 +318,11 @@ Load the snapshots /save_snapshots wrote, so /restore works for them here.
 Their task dir copies must be where they were when they were saved.
 Arguments:
 - dir: directory /save_snapshots wrote to (str)
+- snapshot_ids: load only these and their images (list of str, optional; default all)
 Returns:
 - snapshots: how many can now be restored (int)
 - missing: ids left out because their images or task dir are gone (list of str)
+- unknown: listed snapshot_ids the save does not hold (list of str)
 """
 @app.route('/load_snapshots', methods=['POST'])
 def load_snapshots():
@@ -328,7 +330,7 @@ def load_snapshots():
     if "dir" not in data:
         return jsonify({"error": "No directory provided"}), 400
     try:
-        return jsonify(snapshot_store.load(Path(data['dir']))), 200
+        return jsonify(snapshot_store.load(Path(data['dir']), data.get('snapshot_ids'))), 200
     except FileNotFoundError as e:
         return jsonify({"error": str(e)}), 404
     except Exception as e:

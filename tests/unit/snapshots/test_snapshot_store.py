@@ -220,7 +220,7 @@ def test_save_then_load_moves_snapshots_to_another_manager(monkeypatch, tmp_path
     assert not snapshot.task_dir.exists()
     calls.clear()
     other = SnapshotStore(FakePipeline())
-    assert other.load(out) == {"snapshots": 1, "missing": []}
+    assert other.load(out) == {"snapshots": 1, "missing": [], "unknown": []}
     assert calls[0] == ("load", "-i", str(out / "images-000.tar"))
     assert other.snapshots == {snapshot.snapshot_id: snapshot}  # the same record
     assert (snapshot.task_dir / "docker-compose.yaml").read_text() == "services: {}"
@@ -268,7 +268,7 @@ def test_load_leaves_out_snapshots_whose_images_or_task_dir_are_gone(monkeypatch
 
     fake_images(monkeypatch, {"sha256:1": list(kept.image_names)})
     other = SnapshotStore(FakePipeline())
-    assert other.load(tmp_path / "saved") == {"snapshots": 1, "missing": ["snap_nodir", "snap_noimage"]}
+    assert other.load(tmp_path / "saved") == {"snapshots": 1, "missing": ["snap_nodir", "snap_noimage"], "unknown": []}
     assert list(other.snapshots) == ["snap_abc"]
 
     with pytest.raises(FileNotFoundError):
@@ -386,9 +386,9 @@ def test_load_splits_an_archive_that_lists_too_many_images(monkeypatch, tmp_path
 
     monkeypatch.setattr(snapshot_store, "_docker", fake)
     monkeypatch.setattr(snapshot_store, "_split_archive",
-                        lambda archive, out_dir, split=snapshot_store._split_archive: split(archive, out_dir, per_archive=2))
+                        lambda archive, out_dir, split=snapshot_store._split_archive, **kw: split(archive, out_dir, per_archive=2, **kw))
 
-    assert SnapshotStore(FakePipeline()).load(out) == {"snapshots": 1, "missing": []}
+    assert SnapshotStore(FakePipeline()).load(out) == {"snapshots": 1, "missing": [], "unknown": []}
 
     assert loaded == [("images-part000.tar", ["image0:latest", "image1:latest"]),
                       ("images-part001.tar", ["image2:latest", "image3:latest"]),
@@ -406,3 +406,54 @@ def test_load_reports_any_other_failure_of_an_archive(monkeypatch, tmp_path):
 
     with pytest.raises(RuntimeError, match="images-000.tar failed: Error: no space left"):
         SnapshotStore(FakePipeline()).load(tmp_path / "saved")
+
+
+def test_split_archive_can_keep_only_some_images(tmp_path):
+    manifest = make_archive(tmp_path / "images.tar", images=5)
+
+    parts = list(snapshot_store._split_archive(tmp_path / "images.tar", tmp_path / "parts",
+                                               keep={"image1:latest", "image4:latest", "elsewhere:latest"}))
+
+    assert len(parts) == 1
+    content = read_archive(parts[0])
+    assert json.loads(content["manifest.json"]) == [manifest[1], manifest[4]]
+    assert sorted(content) == ["base.tar", "config1.json", "config4.json", "layer1.tar", "legacy4/layer.tar", "manifest.json"]
+    assert snapshot_store._archive_images(tmp_path / "images.tar") == [f"image{n}:latest" for n in range(5)]
+
+
+def test_load_of_listed_snapshots_loads_only_their_images(monkeypatch, tmp_path):
+    """tvverify restores ~100 of a run's ~3,000 snapshots; loading all of them
+    took up to 2 h 17 min. Only the listed ones' images are copied out of
+    the archives and loaded, and an archive with none of them is skipped."""
+    out = tmp_path / "saved"
+    (out / "task_dirs").mkdir(parents=True)
+    make_archive(out / "images-000.tar", images=3)  # image0..image2
+    make_archive(out / "images-001.tar", images=2)  # image0, image1 again: another archive's own images
+    base = make_snapshot(tmp_path)
+    records = []
+    for snapshot_id, image in [("snap_a", "image0:latest"), ("snap_b", "image2:latest"), ("snap_c", "image1:latest")]:
+        records.append({**base.__dict__, "snapshot_id": snapshot_id, "image_names": [image],
+                        "task_dir": str(base.task_dir)})
+    (out / "snapshots.json").write_text(json.dumps({"snapshots": records}))
+    loaded = []
+
+    def fake(*args: str) -> subprocess.CompletedProcess:
+        if args[0] == "load":
+            loaded.append((Path(args[2]).parent.name, [i["RepoTags"][0] for i in json.loads(read_archive(args[2])["manifest.json"])]))
+        return subprocess.CompletedProcess(args, 0, "sha256:1" if args[:2] == ("image", "inspect") else "", "")
+
+    monkeypatch.setattr(snapshot_store, "_docker", fake)
+    monkeypatch.setattr(snapshot_store, "_archives", lambda d: [out / "images-000.tar"])  # one archive is enough here
+    store = SnapshotStore(FakePipeline())
+
+    assert store.load(out, ["snap_b", "snap_a", "snap_gone"]) == {"snapshots": 2, "missing": [], "unknown": ["snap_gone"]}
+    assert loaded == [("images-000.parts", ["image0:latest", "image2:latest"])]  # not image1, not the whole archive
+    assert sorted(store.snapshots) == ["snap_a", "snap_b"]
+    assert sorted(p.name for p in out.iterdir()) == ["images-000.tar", "images-001.tar", "snapshots.json", "task_dirs"]
+
+    # An archive with none of the listed images is not loaded at all.
+    loaded.clear()
+    monkeypatch.setattr(snapshot_store, "_archives", lambda d: [out / "images-000.tar", out / "images-001.tar"])
+    other = SnapshotStore(FakePipeline())
+    assert other.load(out, ["snap_b"])["snapshots"] == 1
+    assert loaded == [("images-000.parts", ["image2:latest"])]
