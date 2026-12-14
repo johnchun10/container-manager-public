@@ -307,11 +307,15 @@ class SnapshotStore:
             rollout_id = pipeline.rollout_env_id[terminal_id]
             session = pipeline.sessions[terminal_id]
 
+        queued = time.perf_counter()
+        phases = {}
         with self.semaphore:
             st = time.perf_counter()
+            phases["queue"] = st - queued
             pane_log = ""
             if pipeline.enable_caching:
                 pane_log = pipeline.get_pane_logs_local(terminal_id)
+                phases["pane"] = time.perf_counter() - st
                 # Unlike /fork, wait for exit.sh so the commit includes the
                 # cwd and environment it saves.
                 session.send_keys(
@@ -319,23 +323,33 @@ class SnapshotStore:
                     block=True,
                     max_timeout_sec=EXIT_SCRIPT_TIMEOUT_SEC,
                 )
+                phases["exit_sh"] = time.perf_counter() - st - phases["pane"]
 
             token = uuid.uuid4().hex
+            mark = time.perf_counter()
             container_names = get_all_container_by_id(rollout_id)
+            phases["ps"] = time.perf_counter() - mark
             if not container_names:
                 raise RuntimeError(f"no running containers found for terminal {terminal_id}")
             image_names = [name.replace(rollout_id, token) for name in container_names]
+            mark = time.perf_counter()
             for container_name, image_name in zip(container_names, image_names):
                 result = _commit(container_name, image_name)
                 if result.returncode != 0:
                     _remove_images(image_names)
                     raise RuntimeError(f"docker commit failed: {result.stderr}")
+            phases["commit"] = time.perf_counter() - mark
+            mark = time.perf_counter()
             try:
                 task_dir = pipeline.create_forked_task_dir(image_names, task_name, terminal_id)
             except Exception:
                 _remove_images(image_names)
                 raise
+            phases["task_dir"] = time.perf_counter() - mark
 
+        mark = time.perf_counter()
+        layer_bytes = _layer_bytes(image_names)
+        phases["history"] = time.perf_counter() - mark
         snapshot = Snapshot(
             snapshot_id=f"snap_{token}",
             token=token,
@@ -345,12 +359,13 @@ class SnapshotStore:
             parent_rollout_id=rollout_id,
             task_name=task_name,
             pane_log=pane_log,
-            layer_bytes=_layer_bytes(image_names),
+            layer_bytes=layer_bytes,
         )
         with self.snapshots_lock:
             self.snapshots[snapshot.snapshot_id] = snapshot
         print(f"Snapshot {snapshot.snapshot_id} of {terminal_id} took {time.perf_counter() - st:.2f}s, "
               f"{snapshot.layer_bytes} bytes")
+        print("Snapshot phases " + " ".join(f"{name}={seconds:.2f}" for name, seconds in phases.items()))
         return snapshot.snapshot_id
 
     def layer_bytes(self, snapshot_id: str) -> int:
