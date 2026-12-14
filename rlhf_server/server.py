@@ -25,6 +25,7 @@ from rlhf_server.delete.deletion_pipeline import DeletionPipeline
 from rlhf_server.networks.bridge_networks import BridgeNetworks
 from rlhf_server.networks.network_utils import does_container_need_bridge_network
 from rlhf_server.snapshot.snapshot_store import SnapshotNotFound, SnapshotStore, TerminalNotFound
+from rlhf_server.priority import lower_priority, parse_nice
 
 # Install and import terminal bench from this commit - 9f7cb4f4e1363db9c07e331ba81c99a02e5bafcd
 
@@ -92,6 +93,10 @@ def start_terminal():
     data = request.json
     print("Received start request with data:", data)
     task_name = data['task_name']
+    try:
+        nice = parse_nice(data)  # optional: run this terminal at lower CPU priority
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
     if 'rollout_id' not in data:
         rollout_id = str(uuid.uuid4())
     else:
@@ -167,6 +172,8 @@ def start_terminal():
             if enable_caching:
                 setup_tmux_res_in_container(container_name=client_container_name)
                 session.send_keys([f"source {container_resurrect_path}/scripts/startup.sh", 'Enter'], min_timeout_sec=0.1)
+            if nice:
+                print(f"Reniced {lower_priority(client_container_name, nice)} processes of {terminal_id} to {nice}")
             return jsonify({"id": terminal_id}), 200
         
         except Exception as e:
@@ -251,6 +258,8 @@ Start a new terminal from a snapshot. A snapshot can be restored any number
 of times; each restore is independent of the others and of the snapshot.
 Arguments:
 - snapshot_id: id from /snapshot (str)
+- nice: optional, 0-19: renice the terminal's processes (rlhf_server/priority.py);
+  /start takes it too
 Returns:
 - id: the new terminal's id (str)
 """
@@ -260,7 +269,18 @@ def restore_snapshot():
     if "snapshot_id" not in data:
         return jsonify({"error": "No snapshot id provided"}), 400
     try:
-        return jsonify({"id": snapshot_store.restore(data['snapshot_id'])}), 200
+        nice = parse_nice(data)  # optional: run the restored terminal at lower CPU priority
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    try:
+        terminal_id = snapshot_store.restore(data['snapshot_id'])
+        if nice:
+            with state_lock:
+                terminal = terminals.get(terminal_id)
+            if terminal is not None:
+                project = terminal._client_container_name
+                print(f"Reniced {lower_priority(project, nice)} processes of {terminal_id} to {nice}")
+        return jsonify({"id": terminal_id}), 200
     except SnapshotNotFound:
         return jsonify({"error": "Snapshot not found"}), 404
     except Exception as e:
